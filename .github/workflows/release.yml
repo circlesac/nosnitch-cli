@@ -22,10 +22,17 @@ jobs:
           VERSION=$(npx --yes @circlesac/oneup version --target version.go | tail -1)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: versioned-files
-          path: version.go
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          # A failed earlier run leaves an unpublished draft for the same version.
+          if [ "$(gh release view "v${VERSION}" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "v${VERSION}" --yes
+          fi
+          gh release create "v${VERSION}" bin/install.sh \
+            --draft --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes
 
   build:
     needs: version
@@ -56,48 +63,41 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: versioned-files
-
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          go build -ldflags "-s -w" -o nosnitch .
+          go build -ldflags "-s -w -X main.Version=${VERSION}" -o nosnitch .
           tar czf ${{ matrix.name }}.tar.gz nosnitch
 
       - name: Package Debian artifact
         if: matrix.goos == 'linux'
         run: ./packaging/build-deb.sh nosnitch ${{ needs.version.outputs.version }} ${{ matrix.goarch }} .
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: |
-            ${{ matrix.name }}.tar.gz
-            nosnitch_*.deb
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          gh release upload "v${{ needs.version.outputs.version }}" ${{ matrix.name }}.tar.gz nosnitch_*.deb --clobber
 
   release:
     needs: [version, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.version.outputs.version }}
-          generate_release_notes: true
-          files: |
-            artifacts/**/*.tar.gz
-            artifacts/**/*.deb
-            bin/install.sh
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${{ needs.version.outputs.version }}
+          assets=$(gh release view "v${VERSION}" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          printf '%s\n' "$assets"
+          test "$(printf '%s\n' "$assets" | grep -c '\.tar\.gz$')" -eq 4
+          test "$(printf '%s\n' "$assets" | grep -c '\.deb$')" -eq 2
+          gh release edit "v${VERSION}" -R "$GITHUB_REPOSITORY" --draft=false --latest
 
   publish-package-indexes:
     needs: [version, release, build]
@@ -105,19 +105,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v${{ needs.version.outputs.version }}" \
+            --pattern '*.tar.gz' --pattern '*.deb' --dir artifacts
 
       - name: Update Homebrew and APT indexes
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           VERSION="${{ needs.version.outputs.version }}"
-          SHA_DARWIN_ARM64=$(shasum -a 256 artifacts/nosnitch-darwin-arm64/*.tar.gz | cut -d' ' -f1)
-          SHA_DARWIN_AMD64=$(shasum -a 256 artifacts/nosnitch-darwin-amd64/*.tar.gz | cut -d' ' -f1)
-          SHA_LINUX_ARM64=$(shasum -a 256 artifacts/nosnitch-linux-arm64/*.tar.gz | cut -d' ' -f1)
-          SHA_LINUX_AMD64=$(shasum -a 256 artifacts/nosnitch-linux-amd64/*.tar.gz | cut -d' ' -f1)
+          SHA_DARWIN_ARM64=$(shasum -a 256 artifacts/nosnitch-darwin-arm64.tar.gz | cut -d' ' -f1)
+          SHA_DARWIN_AMD64=$(shasum -a 256 artifacts/nosnitch-darwin-amd64.tar.gz | cut -d' ' -f1)
+          SHA_LINUX_ARM64=$(shasum -a 256 artifacts/nosnitch-linux-arm64.tar.gz | cut -d' ' -f1)
+          SHA_LINUX_AMD64=$(shasum -a 256 artifacts/nosnitch-linux-amd64.tar.gz | cut -d' ' -f1)
 
           git clone "https://x-access-token:${GH_TOKEN}@github.com/circlesac/homebrew-tap.git"
           cd homebrew-tap
@@ -128,7 +131,7 @@ jobs:
           sed -i "s/SHA_LINUX_ARM64/${SHA_LINUX_ARM64}/g" Formula/nosnitch.rb
           sed -i "s/SHA_LINUX_AMD64/${SHA_LINUX_AMD64}/g" Formula/nosnitch.rb
 
-          mapfile -t packages < <(find ../artifacts/nosnitch-linux-* -type f -name '*.deb' | sort)
+          mapfile -t packages < <(find ../artifacts -type f -name 'nosnitch_*.deb' | sort)
           test "${#packages[@]}" -eq 2
           for package in "${packages[@]}"; do
             ./apt/scripts/add-package.sh "$package" circlesac/nosnitch-cli "v${VERSION}"
